@@ -1,0 +1,223 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::Server;
+use tonic::Request;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+use afs_fuse::config::FuseServerConfig;
+use afs_fuse::proto::controller_service_client::ControllerServiceClient;
+use afs_fuse::proto::fuse_service_server::{FuseService, FuseServiceServer};
+use afs_fuse::proto::*;
+use afs_fuse::service::FuseServiceImpl;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
+        .init();
+
+    let config = match std::env::args().nth(1) {
+        Some(path) => FuseServerConfig::from_file(&path)?,
+        None => FuseServerConfig::default(),
+    };
+
+    let addr = config.server.listen.parse()?;
+    info!("fuse-server listening on {}", addr);
+    info!("controller at {}", config.server.controller_addr);
+
+    let service = Arc::new(FuseServiceImpl::new(config.server.controller_addr.clone()));
+
+    // Spawn session stream manager (heartbeat + command reader)
+    let stream_service = service.clone();
+    tokio::spawn(session_stream_loop(
+        config.server.controller_addr,
+        stream_service,
+    ));
+
+    // Boot pull: when AFS_BOOTSTRAP_URL is set, fetch the canonical list of
+    // mounts for this workspace from the orchestrator and (re-)issue them.
+    // Covers pod-replacement scenarios where push-from-orchestrator races or
+    // misses (e.g. control-plane restart during a pod replace). Generic by
+    // design — afs-fuse only knows how to GET a URL, not who served it.
+    if let Ok(url) = std::env::var("AFS_BOOTSTRAP_URL") {
+        if !url.is_empty() {
+            let boot_service = service.clone();
+            tokio::spawn(async move {
+                if let Err(e) = boot_pull(&url, &boot_service).await {
+                    warn!("boot pull failed (url={}): {}", url, e);
+                }
+            });
+        }
+    }
+
+    let shutdown_service = service.clone();
+    Server::builder()
+        .add_service(FuseServiceServer::from_arc(service))
+        .serve_with_shutdown(addr, shutdown_signal())
+        .await?;
+
+    info!("shutdown signal received, unmounting active FUSE sessions");
+    shutdown_service.unmount_all().await;
+    info!("fuse-server exited cleanly");
+
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+/// Persistent loop: connect to Controller's SessionStream, send heartbeats, receive commands.
+/// Reconnects with exponential backoff on disconnect.
+async fn session_stream_loop(controller_addr: String, service: Arc<FuseServiceImpl>) {
+    let mut backoff = Duration::from_secs(1);
+    let max_backoff = Duration::from_secs(30);
+
+    loop {
+        info!(
+            "connecting session stream to controller at {}",
+            controller_addr
+        );
+        match connect_session_stream(&controller_addr, &service).await {
+            Ok(()) => {
+                info!("session stream disconnected normally");
+                backoff = Duration::from_secs(1);
+            }
+            Err(e) => {
+                warn!("session stream error: {}", e);
+            }
+        }
+
+        info!("reconnecting session stream in {:?}", backoff);
+        tokio::time::sleep(backoff).await;
+        backoff = std::cmp::min(backoff * 2, max_backoff);
+    }
+}
+
+async fn connect_session_stream(
+    controller_addr: &str,
+    service: &Arc<FuseServiceImpl>,
+) -> Result<()> {
+    let endpoint = format!("http://{}", controller_addr);
+    let mut client = ControllerServiceClient::connect(endpoint).await?;
+
+    // Create channel for sending heartbeats
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let outbound = ReceiverStream::new(rx);
+
+    // Send initial heartbeat before starting the stream (so Controller learns our stream_id)
+    let stream_id = service.stream_id().to_string();
+
+    // Start the bidi stream
+    let response = client.session_stream(outbound).await?;
+    let mut inbound = response.into_inner();
+
+    // Send first heartbeat immediately
+    let initial_mounts: Vec<MountStatus> = service
+        .mount_statuses()
+        .into_iter()
+        .map(|(dir_id, mountpoint)| MountStatus { dir_id, mountpoint })
+        .collect();
+    tx.send(Heartbeat {
+        stream_id: stream_id.clone(),
+        mounts: initial_mounts,
+    })
+    .await?;
+
+    // Spawn heartbeat sender (periodic)
+    let heartbeat_stream_id = stream_id.clone();
+    let heartbeat_service = service.clone();
+    let heartbeat_handle = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+
+            let mount_statuses: Vec<MountStatus> = heartbeat_service
+                .mount_statuses()
+                .into_iter()
+                .map(|(dir_id, mountpoint)| MountStatus { dir_id, mountpoint })
+                .collect();
+
+            let heartbeat = Heartbeat {
+                stream_id: heartbeat_stream_id.clone(),
+                mounts: mount_statuses,
+            };
+
+            if tx.send(heartbeat).await.is_err() {
+                break; // Channel closed
+            }
+        }
+    });
+
+    // Read commands from controller
+    while let Some(cmd) = inbound.message().await? {
+        if let Some(session_command::Command::ForceUnmount(force_unmount)) = cmd.command {
+            info!("received force unmount for {}", force_unmount.mountpoint);
+            if service.force_unmount(&force_unmount.mountpoint) {
+                info!("force unmounted {}", force_unmount.mountpoint);
+            } else {
+                warn!(
+                    "force unmount requested for unknown mountpoint: {}",
+                    force_unmount.mountpoint
+                );
+            }
+        }
+    }
+
+    heartbeat_handle.abort();
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct BootMount {
+    id: String,
+    access_key: String,
+    mountpoint: String,
+    #[serde(default)]
+    readonly: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct BootPullResponse {
+    mounts: Vec<BootMount>,
+}
+
+/// Fetch the bootstrap mount list and re-issue Mount for each. Idempotent:
+/// the service returns ALREADY_EXISTS for mountpoints we're already serving,
+/// which we swallow. Other errors are logged and skipped so one bad share
+/// doesn't block the rest.
+async fn boot_pull(url: &str, service: &Arc<FuseServiceImpl>) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let resp = client.get(url).send().await?.error_for_status()?;
+    let body: BootPullResponse = resp.json().await?;
+    info!("boot pull: {} mount(s) from {}", body.mounts.len(), url);
+    for m in body.mounts {
+        let req = Request::new(MountRequest {
+            id: m.id.clone(),
+            access_key: m.access_key,
+            mountpoint: m.mountpoint.clone(),
+            controller_addr: String::new(),
+            readonly: m.readonly,
+        });
+        match service.mount(req).await {
+            Ok(_) => info!("boot mount ok: id={} at {}", m.id, m.mountpoint),
+            Err(s) if s.code() == tonic::Code::AlreadyExists => {
+                info!("boot mount skip (already present): {}", m.mountpoint);
+            }
+            Err(s) => {
+                warn!("boot mount failed: id={} at {}: {}", m.id, m.mountpoint, s);
+            }
+        }
+    }
+    Ok(())
+}

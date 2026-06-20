@@ -1,0 +1,52 @@
+name: Build & push image
+
+# Builds the afs image and pushes it to GHCR. Auth uses the workflow's
+# GITHUB_TOKEN (packages: write) — no PAT needed.
+#
+#   - workflow_dispatch: build from the current ref, tagged :latest + :<sha>.
+#   - push of a `v<x.y.z>` tag: also tags the image :<x.y.z>.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+env:
+  IMAGE: ghcr.io/neutree-ai/afs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tags
+        id: t
+        run: |
+          tags="$(printf '%s\n%s' "${IMAGE}:latest" "${IMAGE}:${GITHUB_SHA::12}")"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tags="$(printf '%s\n%s' "$tags" "${IMAGE}:${GITHUB_REF_NAME}")"
+          fi
+          { echo "tags<<EOF"; echo "$tags"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.t.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
