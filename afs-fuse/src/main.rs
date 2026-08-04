@@ -198,7 +198,18 @@ async fn boot_pull(url: &str, service: &Arc<FuseServiceImpl>) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
-    let resp = client.get(url).send().await?.error_for_status()?;
+    let mut req = client.get(url);
+    // The list names access keys, so an orchestrator may well want the request
+    // authenticated. Presenting a bearer token when one is configured keeps
+    // this end generic: still just a GET to a URL, with no knowledge of who is
+    // on the other side or what the token means to them. Unset — as when the
+    // orchestrator serves the list unauthenticated — behaves exactly as before.
+    if let Ok(token) = std::env::var("AFS_BOOTSTRAP_TOKEN") {
+        if !token.is_empty() {
+            req = req.bearer_auth(token);
+        }
+    }
+    let resp = req.send().await?.error_for_status()?;
     let body: BootPullResponse = resp.json().await?;
     info!("boot pull: {} mount(s) from {}", body.mounts.len(), url);
     for m in body.mounts {
