@@ -48,9 +48,7 @@ async fn main() -> Result<()> {
         if !url.is_empty() {
             let boot_service = service.clone();
             tokio::spawn(async move {
-                if let Err(e) = boot_pull(&url, &boot_service).await {
-                    warn!("boot pull failed (url={}): {}", url, e);
-                }
+                boot_pull_until_done(&url, &boot_service).await;
             });
         }
     }
@@ -190,10 +188,25 @@ struct BootPullResponse {
     mounts: Vec<BootMount>,
 }
 
+/// Run the boot pull until it has gone through, with exponential backoff.
+/// Nothing else restores a restarted pod's mounts, so an orchestrator or
+/// controller that is briefly unreachable must not leave it without them.
+async fn boot_pull_until_done(url: &str, service: &Arc<FuseServiceImpl>) {
+    let mut backoff = Duration::from_secs(1);
+    let max_backoff = Duration::from_secs(30);
+
+    while let Err(e) = boot_pull(url, service).await {
+        warn!("boot pull failed (url={}), retrying in {:?}: {}", url, backoff, e);
+        tokio::time::sleep(backoff).await;
+        backoff = std::cmp::min(backoff * 2, max_backoff);
+    }
+}
+
 /// Fetch the bootstrap mount list and re-issue Mount for each. Idempotent:
 /// the service returns ALREADY_EXISTS for mountpoints we're already serving,
 /// which we swallow. Other errors are logged and skipped so one bad share
-/// doesn't block the rest.
+/// doesn't block the rest. Fails, so that the caller retries, when the list
+/// can't be fetched or the controller couldn't be reached for a mount.
 async fn boot_pull(url: &str, service: &Arc<FuseServiceImpl>) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -212,6 +225,7 @@ async fn boot_pull(url: &str, service: &Arc<FuseServiceImpl>) -> Result<()> {
     let resp = req.send().await?.error_for_status()?;
     let body: BootPullResponse = resp.json().await?;
     info!("boot pull: {} mount(s) from {}", body.mounts.len(), url);
+    let mut unavailable = 0;
     for m in body.mounts {
         let req = Request::new(MountRequest {
             id: m.id.clone(),
@@ -227,8 +241,68 @@ async fn boot_pull(url: &str, service: &Arc<FuseServiceImpl>) -> Result<()> {
             }
             Err(s) => {
                 warn!("boot mount failed: id={} at {}: {}", m.id, m.mountpoint, s);
+                if s.code() == tonic::Code::Unavailable {
+                    unavailable += 1;
+                }
             }
         }
     }
+    if unavailable > 0 {
+        anyhow::bail!("controller unavailable for {} mount(s)", unavailable);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Answers one request per response, in order.
+    async fn serve(responses: Vec<(&'static str, &'static str)>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/afs-mounts", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (url, handle)
+    }
+
+    // Port 1 refuses connections, so every mount finds the controller down.
+    fn service() -> Arc<FuseServiceImpl> {
+        Arc::new(FuseServiceImpl::new("127.0.0.1:1".to_string()))
+    }
+
+    const ONE_MOUNT: &str = r#"{"mounts":[{"id":"d","access_key":"k","mountpoint":"/mnt/afs/x"}]}"#;
+
+    #[tokio::test]
+    async fn retries_until_the_list_is_served() {
+        let (url, served) =
+            serve(vec![("503 Service Unavailable", ""), ("200 OK", r#"{"mounts":[]}"#)]).await;
+        tokio::time::timeout(Duration::from_secs(20), boot_pull_until_done(&url, &service()))
+            .await
+            .expect("boot pull should finish");
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_when_the_controller_is_unreachable() {
+        let (url, served) = serve(vec![("200 OK", ONE_MOUNT), ("200 OK", r#"{"mounts":[]}"#)]).await;
+        tokio::time::timeout(Duration::from_secs(20), boot_pull_until_done(&url, &service()))
+            .await
+            .expect("boot pull should finish");
+        served.await.unwrap();
+    }
 }
