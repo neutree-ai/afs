@@ -27,6 +27,11 @@ pub struct FuseServiceImpl {
     controller_addr: String,
     stream_id: String,
     mounts: Arc<Mutex<HashMap<String, ActiveMount>>>,
+    /// One lock per mountpoint, held for the whole of a Mount. The boot pull
+    /// and the orchestrator can ask for the same mountpoint at once; the later
+    /// one waits and gets ALREADY_EXISTS once the mount is in place, instead
+    /// of mounting over it.
+    mount_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl FuseServiceImpl {
@@ -36,6 +41,7 @@ impl FuseServiceImpl {
             controller_addr,
             stream_id,
             mounts: Arc::new(Mutex::new(HashMap::new())),
+            mount_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -204,6 +210,15 @@ impl FuseService for FuseServiceImpl {
                 "id, access_key, and mountpoint are required",
             ));
         }
+
+        let mount_lock = self
+            .mount_locks
+            .lock()
+            .unwrap()
+            .entry(req.mountpoint.clone())
+            .or_default()
+            .clone();
+        let _mounting = mount_lock.lock().await;
 
         // Check if already mounted at this mountpoint
         {
